@@ -51,7 +51,7 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use super::{Database, NewReservation, NewTransaction};
+    use super::{Database, NewReservation, NewTransaction, Transaction};
     use crate::calculations::{perform_calculation, CalculationInput};
     use crate::time;
     use std::path::PathBuf;
@@ -194,6 +194,76 @@ mod tests {
             sell_leftover_apples: false,
             credit_liters_available: 0.0,
         }
+    }
+
+    #[derive(Default)]
+    struct StoredTotals {
+        final_price: f64,
+        cider_cost: f64,
+        vat: f64,
+        bottle_diff: f64,
+        container_diff: f64,
+        apple_income: f64,
+        reservation_liters_delta: f64,
+        reservation_credit_total_delta: f64,
+        reservation_credit_used_delta: f64,
+        linked_reservation_liters_delta: f64,
+        linked_reservation_credit_total_delta: f64,
+        linked_reservation_credit_used_delta: f64,
+        apples_kg: f64,
+        returned_bottles: i32,
+        returned_boxes: i32,
+        returned_caissons: i32,
+    }
+
+    /// Aggregate persisted transaction rows the same way reporting code does.
+    fn stored_totals(transactions: &[Transaction]) -> StoredTotals {
+        transactions
+            .iter()
+            .fold(StoredTotals::default(), |mut totals, transaction| {
+                totals.final_price += transaction.final_price;
+                totals.cider_cost += transaction.total_cider_cost;
+                totals.vat += transaction.vat_amount_juice_included;
+                totals.bottle_diff += transaction.bottle_diff;
+                totals.container_diff += transaction.container_diff;
+                totals.apple_income += transaction.apple_income;
+                totals.reservation_liters_delta += transaction.reservation_liters_delta;
+                totals.reservation_credit_total_delta += transaction.reservation_credit_total_delta;
+                totals.reservation_credit_used_delta += transaction.reservation_credit_used_delta;
+                if transaction.reservation_id.is_some() {
+                    totals.linked_reservation_liters_delta += transaction.reservation_liters_delta;
+                    totals.linked_reservation_credit_total_delta +=
+                        transaction.reservation_credit_total_delta;
+                    totals.linked_reservation_credit_used_delta +=
+                        transaction.reservation_credit_used_delta;
+                }
+                totals.apples_kg += transaction.apples_kg;
+                totals.returned_bottles += transaction.returned_bottles;
+                totals.returned_boxes += transaction.returned_boxes;
+                totals.returned_caissons += transaction.returned_caissons;
+                totals
+            })
+    }
+
+    fn assert_reservation_state(
+        db: &Database,
+        reservation_id: i32,
+        picked_up: f64,
+        credit_total: f64,
+        credit_used: f64,
+        apples_kg: f64,
+        bottles: i32,
+        boxes: i32,
+        caissons: i32,
+    ) {
+        let reservation = db.get_reservation_by_id(reservation_id).unwrap().unwrap();
+        approx_eq(reservation.liters_picked_up, picked_up);
+        approx_eq(reservation.credit_liters_total, credit_total);
+        approx_eq(reservation.credit_liters_used, credit_used);
+        approx_eq(reservation.apples_kg, apples_kg);
+        assert_eq!(reservation.returned_bottles, bottles);
+        assert_eq!(reservation.returned_boxes, boxes);
+        assert_eq!(reservation.returned_caissons, caissons);
     }
 
     #[test]
@@ -534,5 +604,485 @@ mod tests {
         let by_reference = db.search_transactions(&linked_tx_id.to_string()).unwrap();
         assert!(by_reference.iter().any(|tx| tx.id == linked_tx_id));
         assert!(by_reference.iter().any(|tx| tx.id == unlinked_tx_id));
+    }
+
+    #[test]
+    fn cashier_to_report_pipeline_with_reservation() {
+        let db = test_db();
+        db.add_season(2040, false).unwrap();
+        let reservation_id = db
+            .add_reservation(sample_reservation(
+                "Pipeline", "Cora", "Esch", "7000", 0.0, 2040,
+            ))
+            .unwrap() as i32;
+
+        let input = CalculationInput {
+            apples_kg: 25.0,
+            returned_bottles: 2,
+            returned_boxes: 1,
+            returned_caissons: 0,
+            requested_liters_boiled: 8,
+            requested_liters_fresh: 2,
+            own_canister_fresh_liters: 1.0,
+            requested_containers: 1,
+            container_type: "box".to_string(),
+            sell_leftover_apples: false,
+            credit_liters_available: 0.0,
+        };
+        let expected = perform_calculation(CalculationInput {
+            apples_kg: 25.0,
+            returned_bottles: 2,
+            returned_boxes: 1,
+            returned_caissons: 0,
+            requested_liters_boiled: 8,
+            requested_liters_fresh: 2,
+            own_canister_fresh_liters: 1.0,
+            requested_containers: 1,
+            container_type: "box".to_string(),
+            sell_leftover_apples: false,
+            credit_liters_available: 0.0,
+        });
+        let transaction = transaction_from_input(input, Some(reservation_id), 2, 1, 0, 1);
+        let transaction_id = db.add_transaction(transaction).unwrap() as i32;
+
+        assert_reservation_state(&db, reservation_id, 11.0, 15.0, 11.0, 25.0, 2, 1, 0);
+
+        let transactions = db.get_transactions_by_date(&today_key()).unwrap();
+        assert_eq!(transactions.len(), 1);
+        assert_eq!(transactions[0].id, transaction_id);
+        let totals = stored_totals(&transactions);
+        approx_eq(totals.final_price, expected.final_price);
+        approx_eq(totals.cider_cost, expected.total_cider_cost);
+        approx_eq(totals.vat, expected.vat_amount_juice_included);
+
+        let storno_id = db.storno_transaction(transaction_id).unwrap() as i32;
+        assert_reservation_state(&db, reservation_id, 0.0, 0.0, 0.0, 0.0, 0, 0, 0);
+
+        let transactions = db.get_transactions_by_date(&today_key()).unwrap();
+        assert_eq!(transactions.len(), 2);
+        assert!(transactions
+            .iter()
+            .any(|tx| tx.id == storno_id && tx.is_storno));
+        let totals = stored_totals(&transactions);
+        approx_eq(totals.final_price, 0.0);
+        approx_eq(totals.cider_cost, 0.0);
+        approx_eq(totals.reservation_liters_delta, 0.0);
+    }
+
+    #[test]
+    fn repeated_transaction_submissions_update_reservation_consistently() {
+        let db = test_db();
+        db.add_season(2041, false).unwrap();
+        let reservation_id = db
+            .add_reservation(sample_reservation(
+                "Repeat", "Sam", "Mamer", "7001", 0.0, 2041,
+            ))
+            .unwrap() as i32;
+
+        let first = transaction_from_input(
+            CalculationInput {
+                apples_kg: 50.0,
+                returned_bottles: 3,
+                returned_boxes: 0,
+                returned_caissons: 0,
+                requested_liters_boiled: 10,
+                requested_liters_fresh: 0,
+                own_canister_fresh_liters: 0.0,
+                requested_containers: 1,
+                container_type: "box".to_string(),
+                sell_leftover_apples: false,
+                credit_liters_available: 0.0,
+            },
+            Some(reservation_id),
+            3,
+            0,
+            0,
+            1,
+        );
+        db.add_transaction(first).unwrap();
+
+        let second = transaction_from_input(
+            CalculationInput {
+                apples_kg: 25.0,
+                returned_bottles: 1,
+                returned_boxes: 1,
+                returned_caissons: 0,
+                requested_liters_boiled: 0,
+                requested_liters_fresh: 5,
+                own_canister_fresh_liters: 0.0,
+                requested_containers: 0,
+                container_type: "box".to_string(),
+                sell_leftover_apples: false,
+                credit_liters_available: 0.0,
+            },
+            Some(reservation_id),
+            1,
+            1,
+            0,
+            0,
+        );
+        db.add_transaction(second).unwrap();
+
+        assert_reservation_state(&db, reservation_id, 15.0, 45.0, 15.0, 75.0, 4, 1, 0);
+        let transactions = db.get_transactions_by_date(&today_key()).unwrap();
+        let totals = stored_totals(&transactions);
+        approx_eq(totals.reservation_liters_delta, 15.0);
+        approx_eq(totals.reservation_credit_total_delta, 45.0);
+        approx_eq(totals.reservation_credit_used_delta, 15.0);
+        approx_eq(totals.apples_kg, 75.0);
+    }
+
+    #[test]
+    fn partial_reservation_fulfilment_over_multiple_transactions() {
+        let db = test_db();
+        db.add_season(2042, false).unwrap();
+        let mut reservation = sample_reservation("Partial", "Lea", "Remich", "7002", 0.0, 2042);
+        reservation.liters_reserved = 30.0;
+        let reservation_id = db.add_reservation(reservation).unwrap() as i32;
+
+        let first = transaction_from_input(
+            CalculationInput {
+                requested_liters_boiled: 12,
+                ..simple_input()
+            },
+            Some(reservation_id),
+            0,
+            0,
+            0,
+            0,
+        );
+        db.add_transaction(first).unwrap();
+        assert_reservation_state(&db, reservation_id, 13.0, 0.0, 0.0, 0.0, 0, 0, 0);
+
+        let second = transaction_from_input(
+            CalculationInput {
+                requested_liters_boiled: 7,
+                requested_liters_fresh: 0,
+                ..simple_input()
+            },
+            Some(reservation_id),
+            0,
+            0,
+            0,
+            0,
+        );
+        db.add_transaction(second).unwrap();
+        assert_reservation_state(&db, reservation_id, 20.0, 0.0, 0.0, 0.0, 0, 0, 0);
+
+        let current = db.get_reservation_by_id(reservation_id).unwrap().unwrap();
+        approx_eq(current.liters_reserved - current.liters_picked_up, 10.0);
+        assert_ne!(current.status, "fulfilled");
+    }
+
+    #[test]
+    fn cancelling_one_of_multiple_related_transactions_only_reverses_that_delta() {
+        let db = test_db();
+        db.add_season(2043, false).unwrap();
+        let reservation_id = db
+            .add_reservation(sample_reservation(
+                "Delta", "Noa", "Wiltz", "7003", 0.0, 2043,
+            ))
+            .unwrap() as i32;
+
+        let first = transaction_from_input(
+            CalculationInput {
+                apples_kg: 30.0,
+                requested_liters_boiled: 6,
+                requested_liters_fresh: 0,
+                ..simple_input()
+            },
+            Some(reservation_id),
+            0,
+            0,
+            0,
+            0,
+        );
+        let first_id = db.add_transaction(first).unwrap() as i32;
+
+        let second = transaction_from_input(
+            CalculationInput {
+                apples_kg: 20.0,
+                requested_liters_boiled: 4,
+                requested_liters_fresh: 0,
+                ..simple_input()
+            },
+            Some(reservation_id),
+            0,
+            1,
+            0,
+            0,
+        );
+        db.add_transaction(second).unwrap();
+        assert_reservation_state(&db, reservation_id, 10.0, 30.0, 10.0, 50.0, 0, 1, 0);
+
+        db.storno_transaction(first_id).unwrap();
+        assert_reservation_state(&db, reservation_id, 4.0, 12.0, 4.0, 20.0, 0, 1, 0);
+
+        let transactions = db.get_transactions_by_date(&today_key()).unwrap();
+        let totals = stored_totals(&transactions);
+        approx_eq(totals.reservation_liters_delta, 4.0);
+        approx_eq(totals.reservation_credit_total_delta, 12.0);
+        approx_eq(totals.reservation_credit_used_delta, 4.0);
+    }
+
+    #[test]
+    fn correction_chain_on_same_reservation_preserves_final_state() {
+        let db = test_db();
+        db.add_season(2044, false).unwrap();
+        let reservation_id = db
+            .add_reservation(sample_reservation(
+                "Chain", "Kim", "Clervaux", "7004", 0.0, 2044,
+            ))
+            .unwrap() as i32;
+
+        let original = transaction_from_input(
+            CalculationInput {
+                apples_kg: 40.0,
+                requested_liters_boiled: 12,
+                requested_liters_fresh: 0,
+                ..simple_input()
+            },
+            Some(reservation_id),
+            2,
+            0,
+            0,
+            0,
+        );
+        let original_id = db.add_transaction(original).unwrap() as i32;
+
+        let correction = transaction_from_input(
+            CalculationInput {
+                apples_kg: 45.0,
+                requested_liters_boiled: 10,
+                requested_liters_fresh: 2,
+                ..simple_input()
+            },
+            Some(reservation_id),
+            1,
+            1,
+            0,
+            0,
+        );
+        let correction_id = db.add_transaction(correction).unwrap() as i32;
+
+        db.storno_transaction(original_id).unwrap();
+        assert_reservation_state(&db, reservation_id, 12.0, 27.0, 12.0, 45.0, 1, 1, 0);
+
+        db.storno_transaction(correction_id).unwrap();
+        assert_reservation_state(&db, reservation_id, 0.0, 0.0, 0.0, 0.0, 0, 0, 0);
+
+        let transactions = db.get_transactions_by_date(&today_key()).unwrap();
+        let totals = stored_totals(&transactions);
+        approx_eq(totals.final_price, 0.0);
+        approx_eq(totals.reservation_liters_delta, 0.0);
+        approx_eq(totals.apples_kg, 0.0);
+        assert_eq!(transactions.iter().filter(|tx| tx.is_storno).count(), 2);
+    }
+
+    #[test]
+    fn reporting_known_dataset_matches_expected_totals() {
+        let db = test_db();
+        db.add_season(2045, false).unwrap();
+        let reservation_id = db
+            .add_reservation(sample_reservation(
+                "Dataset", "Ari", "Diekirch", "7005", 0.0, 2045,
+            ))
+            .unwrap() as i32;
+
+        let normal = transaction_from_input(simple_input(), None, 0, 0, 0, 0);
+        db.add_transaction(normal).unwrap();
+
+        let reservation_tx = transaction_from_input(
+            CalculationInput {
+                apples_kg: 10.0,
+                requested_liters_boiled: 2,
+                requested_liters_fresh: 0,
+                ..simple_input()
+            },
+            Some(reservation_id),
+            0,
+            0,
+            0,
+            0,
+        );
+        db.add_transaction(reservation_tx).unwrap();
+
+        let returns = transaction_from_input(
+            CalculationInput {
+                requested_liters_boiled: 0,
+                requested_liters_fresh: 0,
+                ..simple_input()
+            },
+            None,
+            0,
+            1,
+            0,
+            0,
+        );
+        db.add_transaction(returns).unwrap();
+
+        let buyback = transaction_from_input(
+            CalculationInput {
+                apples_kg: 20.0,
+                requested_liters_boiled: 0,
+                requested_liters_fresh: 0,
+                sell_leftover_apples: true,
+                ..simple_input()
+            },
+            None,
+            0,
+            0,
+            0,
+            0,
+        );
+        db.add_transaction(buyback).unwrap();
+
+        let transactions = db.get_transactions_by_date(&today_key()).unwrap();
+        assert_eq!(transactions.len(), 4);
+        let totals = stored_totals(&transactions);
+
+        approx_eq(totals.final_price, -3.55);
+        approx_eq(totals.cider_cost, 7.10);
+        approx_eq(totals.vat, 0.20679611650485438);
+        approx_eq(totals.bottle_diff, 0.75);
+        approx_eq(totals.container_diff, -7.0);
+        approx_eq(totals.apple_income, 4.4);
+        approx_eq(totals.linked_reservation_liters_delta, 2.0);
+        approx_eq(totals.linked_reservation_credit_total_delta, 6.0);
+        approx_eq(totals.linked_reservation_credit_used_delta, 2.0);
+    }
+
+    #[test]
+    fn reporting_remains_consistent_after_multiple_cancellations() {
+        let db = test_db();
+        db.add_season(2046, false).unwrap();
+        let reservation_id = db
+            .add_reservation(sample_reservation(
+                "Cancel",
+                "Mia",
+                "Ettelbruck",
+                "7006",
+                0.0,
+                2046,
+            ))
+            .unwrap() as i32;
+
+        let first_id = db
+            .add_transaction(transaction_from_input(simple_input(), None, 0, 0, 0, 0))
+            .unwrap() as i32;
+
+        let second_id = db
+            .add_transaction(transaction_from_input(
+                CalculationInput {
+                    apples_kg: 30.0,
+                    requested_liters_boiled: 6,
+                    requested_liters_fresh: 0,
+                    ..simple_input()
+                },
+                Some(reservation_id),
+                0,
+                0,
+                0,
+                0,
+            ))
+            .unwrap() as i32;
+
+        let kept = transaction_from_input(
+            CalculationInput {
+                apples_kg: 15.0,
+                requested_liters_boiled: 3,
+                requested_liters_fresh: 0,
+                ..simple_input()
+            },
+            Some(reservation_id),
+            1,
+            0,
+            0,
+            0,
+        );
+        db.add_transaction(kept).unwrap();
+
+        db.storno_transaction(first_id).unwrap();
+        db.storno_transaction(second_id).unwrap();
+
+        let transactions = db.get_transactions_by_date(&today_key()).unwrap();
+        assert_eq!(transactions.len(), 5);
+        let totals = stored_totals(&transactions);
+
+        approx_eq(totals.reservation_liters_delta, 3.0);
+        approx_eq(totals.reservation_credit_total_delta, 9.0);
+        approx_eq(totals.reservation_credit_used_delta, 3.0);
+        approx_eq(totals.apples_kg, 15.0);
+        approx_eq(totals.final_price, 3.3);
+        assert_reservation_state(&db, reservation_id, 3.0, 9.0, 3.0, 15.0, 1, 0, 0);
+    }
+
+    #[test]
+    fn invalid_storno_does_not_change_state() {
+        let db = test_db();
+        let transaction_id = db
+            .add_transaction(transaction_from_input(simple_input(), None, 0, 0, 0, 0))
+            .unwrap() as i32;
+        let storno_id = db.storno_transaction(transaction_id).unwrap() as i32;
+
+        let before = db.get_transactions_by_date(&today_key()).unwrap();
+        let before_totals = stored_totals(&before);
+
+        assert!(db.storno_transaction(transaction_id).is_err());
+        assert!(db.storno_transaction(storno_id).is_err());
+
+        let after = db.get_transactions_by_date(&today_key()).unwrap();
+        let after_totals = stored_totals(&after);
+        assert_eq!(after.len(), before.len());
+        approx_eq(after_totals.final_price, before_totals.final_price);
+        approx_eq(after_totals.cider_cost, before_totals.cider_cost);
+        approx_eq(
+            after_totals.reservation_liters_delta,
+            before_totals.reservation_liters_delta,
+        );
+    }
+
+    #[test]
+    fn linked_transaction_insert_is_atomic_on_failure() {
+        let db = test_db();
+        db.add_season(2047, false).unwrap();
+        let reservation_id = db
+            .add_reservation(sample_reservation(
+                "Atomic", "Jo", "Mertert", "7007", 0.0, 2047,
+            ))
+            .unwrap() as i32;
+
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TRIGGER fail_reservation_pickup_update
+                BEFORE UPDATE OF liters_picked_up ON reservations
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced reservation update failure');
+                END;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let failed = db.add_transaction(transaction_from_input(
+            CalculationInput {
+                apples_kg: 20.0,
+                requested_liters_boiled: 4,
+                requested_liters_fresh: 0,
+                ..simple_input()
+            },
+            Some(reservation_id),
+            0,
+            0,
+            0,
+            0,
+        ));
+        assert!(failed.is_err());
+
+        let transactions = db.get_transactions_by_date(&today_key()).unwrap();
+        assert!(transactions.is_empty());
+        assert_reservation_state(&db, reservation_id, 0.0, 0.0, 0.0, 0.0, 0, 0, 0);
     }
 }

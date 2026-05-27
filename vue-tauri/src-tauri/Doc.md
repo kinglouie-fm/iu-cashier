@@ -227,6 +227,7 @@ Index:
 #### `add_transaction(NewTransaction) -> rowid`
 - Inserts a row into `transactions`.
 - Uses `Utc::now()` to set `date_time`.
+- Executes the transaction insert and all linked reservation updates inside one SQLite transaction.
 - If `reservation_id` exists:
   - increments `reservations.liters_picked_up` by:
     - boiled liters + fresh liters + own_canister_fresh_liters
