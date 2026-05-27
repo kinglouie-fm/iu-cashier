@@ -3,12 +3,13 @@ use crate::time;
 use rusqlite::{params, Row};
 
 impl Database {
-    /// Add a transaction and persist the calculation snapshot used for reports.
+    /// Add a transaction and persist the calculation snapshot used for reports and receipts.
     ///
     /// When a reservation is linked, the reservation is updated with the transaction deltas
     /// for picked-up liters, apple credit, delivered apples, and returned packaging.
     pub fn add_transaction(&self, t: NewTransaction) -> Result<i64, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         let date_time = time::timestamp();
 
         let (
@@ -17,7 +18,7 @@ impl Database {
             reservation_credit_used_delta,
         ) = reservation_deltas_for_transaction(&t);
 
-        conn.execute(
+        tx.execute(
             r#"
             INSERT INTO transactions (
                 date_time, apples_kg, returned_bottles, returned_boxes, returned_caissons,
@@ -99,10 +100,10 @@ impl Database {
             ],
         )?;
 
-        let row_id = conn.last_insert_rowid();
+        let row_id = tx.last_insert_rowid();
 
         if let Some(res_id) = t.reservation_id {
-            conn.execute(
+            tx.execute(
                 r#"
                 UPDATE reservations
                 SET liters_picked_up = liters_picked_up + ?1,
@@ -112,7 +113,7 @@ impl Database {
                 params![reservation_liters_delta, date_time, res_id],
             )?;
 
-            conn.execute(
+            tx.execute(
                 r#"
                 UPDATE reservations
                 SET credit_liters_total = credit_liters_total + ?1,
@@ -128,8 +129,7 @@ impl Database {
                 ],
             )?;
 
-            // 23-spec: track apples and vidange cumulatively on the reservation.
-            conn.execute(
+            tx.execute(
                 r#"
                 UPDATE reservations
                 SET apples_kg        = apples_kg + ?1,
@@ -149,6 +149,7 @@ impl Database {
                 ],
             )?;
         }
+        tx.commit()?;
         Ok(row_id)
     }
 
@@ -362,7 +363,7 @@ impl Database {
         rows.collect()
     }
 
-    /// Fetch one transaction by id for detail views.
+    /// Fetch one transaction by id for detail views and receipt reprints.
     pub fn get_transaction_by_id(
         &self,
         transaction_id: i32,
